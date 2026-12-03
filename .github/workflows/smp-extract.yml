@@ -298,8 +298,26 @@ jobs:
           echo "Nothing was committed. Where to look, in order:" >> "${GITHUB_STEP_SUMMARY}"
           echo "" >> "${GITHUB_STEP_SUMMARY}"
           echo "1. The **Portal preflight** section of this summary — did the portal answer the runner at all?" >> "${GITHUB_STEP_SUMMARY}"
-          echo "2. \`failure_report.json\` in the uploaded artifact (written even when no bundle is produced)." >> "${GITHUB_STEP_SUMMARY}"
-          echo "3. The failed step's log for the extractor's stderr." >> "${GITHUB_STEP_SUMMARY}"
+          echo "2. The extractor's failure report (repeated below and in the uploaded artifact)." >> "${GITHUB_STEP_SUMMARY}"
+          echo "3. The failed step's log for the extractor's full stderr." >> "${GITHUB_STEP_SUMMARY}"
           echo "" >> "${GITHUB_STEP_SUMMARY}"
           echo "Common causes: the portal refusing GitHub-runner traffic (navigation timeouts)," >> "${GITHUB_STEP_SUMMARY}"
           echo "missing secrets, an expired account, a changed login form, or portal rate limiting." >> "${GITHUB_STEP_SUMMARY}"
+
+          # Surface the machine-readable failure report as annotations and in
+          # the summary. Annotations are what shows up on the run page without
+          # opening logs or the artifact — the failure used to be invisible.
+          REPORT="${RUNNER_TEMP}/smp-exports/failure_report.json"
+          if [ -f "${REPORT}" ]; then
+            error_type="$(sed -n 's/.*"error_type": "\([^"]*\)".*/\1/p' "${REPORT}" | head -n 1)"
+            error_msg="$(sed -n 's/.*"error": "\([^"]*\)".*/\1/p' "${REPORT}" | head -n 1 | tr '\n' ' ')"
+            echo "::error::Extractor failure — ${error_type:-unknown}: ${error_msg:-see failure_report.json in the artifact}"
+            {
+              echo ""
+              echo "### Extractor failure report"
+              echo ""
+              echo '```json'
+              cat "${REPORT}"
+              echo '```'
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi

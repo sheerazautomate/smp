@@ -400,6 +400,7 @@ GOTO_BACKOFF_SECONDS = (1.5, 4.0)
 def _goto(page: Any, url: str, timeout_ms: int) -> Any:
     response = None
     last_exc: Exception | None = None
+    attempt_errors: list[str] = []
     for attempt in range(GOTO_ATTEMPTS):
         if attempt:
             time.sleep(GOTO_BACKOFF_SECONDS[min(attempt - 1, len(GOTO_BACKOFF_SECONDS) - 1)])
@@ -408,9 +409,16 @@ def _goto(page: Any, url: str, timeout_ms: int) -> Any:
         except Exception as exc:
             last_exc = exc
             response = None
+            # Keep the per-attempt error names: a mix of, say, connection
+            # resets and timeouts points at a firewall, while uniform timeouts
+            # point at a stalled server. The summary carries this into
+            # failure_report.json, which is the only failure evidence the CI
+            # artifact keeps.
+            attempt_errors.append(type(exc).__name__)
             continue
 
         last_exc = None
+        attempt_errors = []
         status = response.status if response is not None else None
         if status == 429:
             raise RateLimitedError("Portal returned HTTP 429; stopping to avoid overloading it.")
@@ -422,9 +430,10 @@ def _goto(page: Any, url: str, timeout_ms: int) -> Any:
         return response
 
     if last_exc is not None:
+        detail = ", ".join(attempt_errors) or type(last_exc).__name__
         raise ExtractionError(
-            f"Navigation failed ({type(last_exc).__name__}) "
-            f"after {GOTO_ATTEMPTS} attempts."
+            f"Navigation failed after {GOTO_ATTEMPTS} attempts "
+            f"(errors: {detail}; last: {type(last_exc).__name__})."
         ) from last_exc
     return response
 
