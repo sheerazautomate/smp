@@ -157,6 +157,45 @@ jobs:
             exit 1
           fi
 
+      - name: Portal preflight check
+        # Diagnostic only: never fails the job. Recent repeated failures were
+        # navigation timeouts — the portal not answering the runner at all —
+        # and without this probe the logs only showed "exit 2" minutes later.
+        # The extractor's own retries are the final arbiter; this step just
+        # records, up front, whether the portal answered and how fast.
+        run: |
+          PORTAL="$(python -c 'from smp_extractor.collector import DEFAULT_BASE_URL; print(DEFAULT_BASE_URL)')"
+          echo "Probing ${PORTAL}/ from the runner..."
+          reachable=0
+          metrics=""
+          for attempt in 1 2 3; do
+            # `if` keeps a curl failure away from the shell's `set -e`: a probe
+            # that cannot reach the portal must be recorded, not kill the step.
+            if metrics="$(curl -sS -o /dev/null --max-time 25 \
+              -w 'HTTP %{http_code} · connect %{time_connect}s · TLS %{time_appconnect}s · TTFB %{time_starttransfer}s · total %{time_total}s · ip %{remote_ip}' \
+              "${PORTAL}/" 2>&1)"; then
+              echo "::notice::Preflight attempt ${attempt}: ${metrics}"
+              reachable=1
+              break
+            else
+              rc=$?
+              echo "::warning::Preflight attempt ${attempt} failed (curl exit ${rc}): ${metrics}"
+              sleep 3
+            fi
+          done
+          if [ "${reachable}" -ne 1 ]; then
+            echo "::error::The SMP portal did not answer from this runner after 3 attempts. The site may be down, rate limiting, or blocking GitHub-hosted runner IPs. The extraction will still run; if it fails with navigation timeouts, the portal or its firewall must allow CI traffic (or move this workflow to a self-hosted runner)."
+          fi
+          {
+            echo "### Portal preflight"
+            echo ""
+            if [ "${reachable}" -eq 1 ]; then
+              echo "- Portal answered: ${metrics}"
+            else
+              echo "- Portal did **not** answer from the runner (3 attempts failed). Last error: ${metrics}"
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
       - name: Extract tables
         run: |
           mapfile -t CODES < <(
@@ -177,7 +216,11 @@ jobs:
           python -m smp_extractor "${ARGS[@]}"
           STATUS=$?
           set -e
-          if [ "${STATUS}" -ne 0 ]; then
+          echo "EXTRACT_EXIT=${STATUS}" >> "$GITHUB_ENV"
+          if [ "${STATUS}" -eq 2 ]; then
+            echo "::error::The extractor could not complete (exit 2): the portal was unreachable, sign-in failed, or the run crashed. No export bundle was produced. See the Portal preflight check above and the failure_report.json in the uploaded artifact."
+            echo "EXTRACT_INCOMPLETE=1" >> "$GITHUB_ENV"
+          elif [ "${STATUS}" -ne 0 ]; then
             echo "::warning::The extractor reported incomplete or failed schools (exit ${STATUS}). Review the manifest's completeness columns."
             echo "EXTRACT_INCOMPLETE=1" >> "$GITHUB_ENV"
           fi
@@ -222,11 +265,20 @@ jobs:
       - name: Fail the run if any school was incomplete
         if: ${{ success() && env.EXTRACT_INCOMPLETE == '1' }}
         run: |
-          echo "### Export published, but incomplete" >> "${GITHUB_STEP_SUMMARY}"
-          echo "" >> "${GITHUB_STEP_SUMMARY}"
-          echo "At least one table captured fewer rows than the portal reported." >> "${GITHUB_STEP_SUMMARY}"
-          echo "Check the \`Rows missing\` column in the Summary sheet, or each table's" >> "${GITHUB_STEP_SUMMARY}"
-          echo "\`rows_expected\` / \`rows_missing\` fields in run_manifest.json." >> "${GITHUB_STEP_SUMMARY}"
+          if [ "${EXTRACT_EXIT:-}" = "2" ]; then
+            echo "### Extraction failed — no export produced" >> "${GITHUB_STEP_SUMMARY}"
+            echo "" >> "${GITHUB_STEP_SUMMARY}"
+            echo "The extractor exited 2: the portal was unreachable, sign-in failed," >> "${GITHUB_STEP_SUMMARY}"
+            echo "or the run crashed before any table was captured. Details: the Portal" >> "${GITHUB_STEP_SUMMARY}"
+            echo "preflight check above, the extractor's stderr, and \`failure_report.json\`" >> "${GITHUB_STEP_SUMMARY}"
+            echo "in the uploaded artifact." >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "### Export published, but incomplete" >> "${GITHUB_STEP_SUMMARY}"
+            echo "" >> "${GITHUB_STEP_SUMMARY}"
+            echo "At least one table captured fewer rows than the portal reported." >> "${GITHUB_STEP_SUMMARY}"
+            echo "Check the \`Rows missing\` column in the Summary sheet, or each table's" >> "${GITHUB_STEP_SUMMARY}"
+            echo "\`rows_expected\` / \`rows_missing\` fields in run_manifest.json." >> "${GITHUB_STEP_SUMMARY}"
+          fi
           exit 1
 
       - name: Upload the bundle as an artifact
@@ -243,5 +295,29 @@ jobs:
         run: |
           echo "### SMP extraction failed" >> "${GITHUB_STEP_SUMMARY}"
           echo "" >> "${GITHUB_STEP_SUMMARY}"
-          echo "Check the failed step's log. Nothing was committed." >> "${GITHUB_STEP_SUMMARY}"
-          echo "Common causes: missing secrets, an expired account, a changed login form, or portal rate limiting." >> "${GITHUB_STEP_SUMMARY}"
+          echo "Nothing was committed. Where to look, in order:" >> "${GITHUB_STEP_SUMMARY}"
+          echo "" >> "${GITHUB_STEP_SUMMARY}"
+          echo "1. The **Portal preflight** section of this summary — did the portal answer the runner at all?" >> "${GITHUB_STEP_SUMMARY}"
+          echo "2. The extractor's failure report (repeated below and in the uploaded artifact)." >> "${GITHUB_STEP_SUMMARY}"
+          echo "3. The failed step's log for the extractor's full stderr." >> "${GITHUB_STEP_SUMMARY}"
+          echo "" >> "${GITHUB_STEP_SUMMARY}"
+          echo "Common causes: the portal refusing GitHub-runner traffic (navigation timeouts)," >> "${GITHUB_STEP_SUMMARY}"
+          echo "missing secrets, an expired account, a changed login form, or portal rate limiting." >> "${GITHUB_STEP_SUMMARY}"
+
+          # Surface the machine-readable failure report as annotations and in
+          # the summary. Annotations are what shows up on the run page without
+          # opening logs or the artifact — the failure used to be invisible.
+          REPORT="${RUNNER_TEMP}/smp-exports/failure_report.json"
+          if [ -f "${REPORT}" ]; then
+            error_type="$(sed -n 's/.*"error_type": "\([^"]*\)".*/\1/p' "${REPORT}" | head -n 1)"
+            error_msg="$(sed -n 's/.*"error": "\([^"]*\)".*/\1/p' "${REPORT}" | head -n 1 | tr '\n' ' ')"
+            echo "::error::Extractor failure — ${error_type:-unknown}: ${error_msg:-see failure_report.json in the artifact}"
+            {
+              echo ""
+              echo "### Extractor failure report"
+              echo ""
+              echo '```json'
+              cat "${REPORT}"
+              echo '```'
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi

@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from .collector import DEFAULT_BASE_URL, DEFAULT_CODES, ExtractionError, extract_schools
-from .exporters import write_export_bundle
+from .exporters import TOOL_VERSION, write_export_bundle
 
 
 def _validate_codes(codes: list[str]) -> list[str]:
@@ -90,6 +92,41 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _write_failure_report(
+    output_dir: Path,
+    base_url: str,
+    codes: list[str],
+    exc: BaseException,
+) -> None:
+    """Record why a hard failure happened so the run artifact keeps evidence.
+
+    When navigation or authentication fails the extractor exits 2 without a
+    bundle, and the workflow's artifact upload then has nothing to keep. This
+    file is deliberately *not* a bundle directory containing run_manifest.json,
+    so ``publish_exports.py`` still reports "no completed export bundle" and
+    never commits a failure report into ``data/exports``.
+    """
+    try:
+        output_dir.mkdir(parents=True, exist_ok=True)
+        report = {
+            "tool": "smp-table-extractor",
+            "version": TOOL_VERSION,
+            "generated_at_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "base_url": base_url,
+            "requested_codes": list(codes),
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+        }
+        path = output_dir / "failure_report.json"
+        path.write_text(
+            json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        print(f"Failure report written: {path}", file=sys.stderr)
+    except OSError as write_exc:
+        print(f"Could not write the failure report: {write_exc}", file=sys.stderr)
+
+
 def _print_results(results: list, output_dir: Path) -> None:
     print("\nExtraction summary")
     print("=" * 72)
@@ -147,6 +184,7 @@ def main(argv: list[str] | None = None) -> int:
         output_dir = write_export_bundle(results, base_url, args.output_dir)
     except (ExtractionError, OSError, ValueError) as exc:
         print(f"Extraction failed: {exc}", file=sys.stderr)
+        _write_failure_report(args.output_dir, base_url, codes, exc)
         return 2
     except KeyboardInterrupt:
         print("\nCancelled by user. No further portal requests will be made.", file=sys.stderr)

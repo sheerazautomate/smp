@@ -178,6 +178,16 @@ data/exports/
 Failures — missing secrets, an expired account, a changed login form, or HTTP 429 —
 fail the job with a clear message and commit nothing.
 
+### When a run fails
+
+Navigation to the portal is retried three times with growing backoff, and a
+"Portal preflight check" step probes the site with `curl` before extraction, so
+the run summary immediately says whether the portal answered the runner at all.
+If the extractor still cannot finish, it writes a `failure_report.json` into
+the run's `smp-export-<run_id>` artifact (error type and message, requested
+codes, timestamp) and the failure step repeats it as a run annotation. The
+report is never committed into `data/exports` — only complete bundles are.
+
 `.github/workflows/checks.yml` runs the unit tests on every push and pull request.
 
 ## Fill the Google Sheet
