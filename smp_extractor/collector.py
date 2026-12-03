@@ -388,28 +388,44 @@ def _settle(page: Any, short_wait_ms: int = 350) -> None:
         pass
 
 
+# The portal has been seen to stop answering GitHub-hosted runners outright,
+# so two attempts with a single short wait were not enough to ride out a
+# transient outage. Three attempts with growing backoff survive a blip while
+# still failing a real outage in a bounded time. 429 (rate limiting) and other
+# 4xx answers keep failing fast: retrying those only annoys the portal.
+GOTO_ATTEMPTS = 3
+GOTO_BACKOFF_SECONDS = (1.5, 4.0)
+
+
 def _goto(page: Any, url: str, timeout_ms: int) -> Any:
     response = None
-    for attempt in range(2):
+    last_exc: Exception | None = None
+    for attempt in range(GOTO_ATTEMPTS):
+        if attempt:
+            time.sleep(GOTO_BACKOFF_SECONDS[min(attempt - 1, len(GOTO_BACKOFF_SECONDS) - 1)])
         try:
             response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
         except Exception as exc:
-            if attempt == 1:
-                raise ExtractionError(f"Navigation failed ({type(exc).__name__}).") from exc
-            time.sleep(1.5)
+            last_exc = exc
+            response = None
             continue
 
+        last_exc = None
         status = response.status if response is not None else None
         if status == 429:
             raise RateLimitedError("Portal returned HTTP 429; stopping to avoid overloading it.")
-        if status is not None and status >= 500 and attempt == 0:
-            time.sleep(1.5)
+        if status is not None and status >= 500 and attempt < GOTO_ATTEMPTS - 1:
             continue
         if status is not None and status >= 400:
             raise ExtractionError(f"Portal returned HTTP {status} for the requested page.")
         _settle(page)
         return response
 
+    if last_exc is not None:
+        raise ExtractionError(
+            f"Navigation failed ({type(last_exc).__name__}) "
+            f"after {GOTO_ATTEMPTS} attempts."
+        ) from last_exc
     return response
 
 
