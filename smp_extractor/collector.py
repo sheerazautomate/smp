@@ -396,6 +396,90 @@ def _settle(page: Any, short_wait_ms: int = 350) -> None:
 GOTO_ATTEMPTS = 3
 GOTO_BACKOFF_SECONDS = (1.5, 4.0)
 
+# ``page.goto`` waits for a *load state*, not for the response. The portal's
+# pages pull in third-party scripts and analytics whose requests can hang for
+# minutes from a GitHub runner (the preflight curl gets a 200 in ~2 s while the
+# browser sits waiting). A ``domcontentloaded`` wait then burns the whole
+# navigation timeout and fails the run even though the HTML arrived and every
+# table the extractor reads is already in the DOM.
+#
+# So navigation is committed against the *response*: the first real load state
+# is tried for a short window, and if the page has answered 2xx by then the
+# navigation is accepted and the remaining settle happens in ``_settle``. Only
+# when that window elapses is the page checked for usable tables before giving
+# up, so a genuinely blank or stalled response still counts as a failure.
+GOTO_FIRST_WAIT_FRACTION = 0.35
+GOTO_FIRST_WAIT_MIN_MS = 8000
+GOTO_FIRST_WAIT_MAX_MS = 20000
+#: How long a page that timed out may take to finish rendering its tables.
+GOTO_SALVAGE_WAIT_MS = 4000
+
+#: How many times one school page is attempted before it is reported as failed.
+#: A run holds a browser session across six schools; losing all of them because
+#: the fourth hit a transient stall wasted a whole workflow run.
+SCHOOL_ATTEMPTS = 3
+SCHOOL_RETRY_DELAY_SECONDS = 3.0
+
+
+def _first_wait_ms(timeout_ms: int) -> int:
+    """The short initial load-state window inside one navigation attempt."""
+    fraction = int(max(1, timeout_ms) * GOTO_FIRST_WAIT_FRACTION)
+    return max(GOTO_FIRST_WAIT_MIN_MS, min(GOTO_FIRST_WAIT_MAX_MS, fraction))
+
+
+def _page_document_state(page: Any) -> dict[str, Any]:
+    """Describe the live document: whether it has a body and whether it is loaded.
+
+    A navigation that committed but whose sub-resources are still loading
+    leaves ``readyState`` at ``loading``/``interactive`` with the tables already
+    rendered — exactly the state the portal stalls in. ``complete`` means the
+    load event fired, so a timeout with ``complete`` is a real failure.
+    """
+    script = (
+        "() => ({ body: !!(document && document.body), "
+        "readyState: String(document && document.readyState || '') })"
+    )
+    # A navigation that is still committing destroys the execution context, so
+    # a single evaluate can fail spuriously. Two short tries keep a committed
+    # page from being misread as a blank one.
+    for attempt in range(2):
+        try:
+            state = page.evaluate(script)
+        except Exception:
+            state = None
+        if isinstance(state, dict):
+            return state
+        if attempt == 0:
+            try:
+                page.wait_for_timeout(400)
+            except Exception:
+                return {"body": False, "readyState": ""}
+    return {"body": False, "readyState": ""}
+
+
+def _page_has_content(page: Any) -> bool:
+    """True when the response was stored as a document that is still loading.
+
+    A response that arrived but whose body never started writing leaves an
+    about:blank page; that must not be mistaken for a successfully rendered
+    page. A document that already reached ``complete`` is a finished document,
+    so a navigation timeout there is a real failure rather than a stall.
+    """
+    state = _page_document_state(page)
+    return bool(state.get("body")) and str(state.get("readyState")) != "complete"
+
+
+def _wait_for_tables(page: Any, timeout_ms: int) -> bool:
+    """Wait for a rendered table, then for the DOM to stop growing."""
+    try:
+        page.wait_for_selector("table", state="attached", timeout=timeout_ms)
+    except Exception:
+        pass
+    try:
+        return page.locator("table").count() > 0
+    except Exception:
+        return False
+
 
 def _goto(page: Any, url: str, timeout_ms: int) -> Any:
     response = None
@@ -404,28 +488,67 @@ def _goto(page: Any, url: str, timeout_ms: int) -> Any:
     for attempt in range(GOTO_ATTEMPTS):
         if attempt:
             time.sleep(GOTO_BACKOFF_SECONDS[min(attempt - 1, len(GOTO_BACKOFF_SECONDS) - 1)])
+        response = None
+        first_wait_error: Exception | None = None
         try:
-            response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            # "commit" returns as soon as the response arrived and the
+            # document started loading; it does not wait for every sub-resource
+            # the portal pulls in. Rendering is then completed by _settle().
+            response = page.goto(url, wait_until="commit", timeout=_first_wait_ms(timeout_ms))
         except Exception as exc:
-            last_exc = exc
-            response = None
+            first_wait_error = exc
+
+        status = _response_status(response) if response is not None else None
+        on_requested_document = _same_document(page, url)
+        if status is None and on_requested_document:
+            # ``goto`` raised mid-navigation: the browser may still have
+            # committed the response, so read the live document's status.
+            # Only do this when the document is the requested URL — otherwise
+            # the previous school's page would be mistaken for this one.
+            status = _current_response_status(page)
+
+        if status == 429:
+            raise RateLimitedError("Portal returned HTTP 429; stopping to avoid overloading it.")
+        if status is not None and status >= 500:
+            last_exc = first_wait_error
+            attempt_errors.append(f"HTTP {status}")
+            if attempt < GOTO_ATTEMPTS - 1:
+                continue
+            raise ExtractionError(
+                f"Portal returned HTTP {status} for the requested page "
+                f"after {GOTO_ATTEMPTS} attempts."
+            )
+        if status is not None and status >= 400:
+            raise ExtractionError(f"Portal returned HTTP {status} for the requested page.")
+
+        if first_wait_error is not None:
+            # ``goto`` did not reach "commit" inside the short window. The
+            # navigation is not cancelled by the timeout, so the response may
+            # have landed a moment later: judge the document itself rather than
+            # the timeout alone.
+            # window. If the response arrived and the saved document has a
+            # body, the page is usable: give it a bounded chance to render its
+            # tables and accept it. Otherwise this attempt really failed.
+            usable = (
+                on_requested_document
+                and _page_has_content(page)
+                and (status is None or 200 <= status < 400)
+            )
+            if usable:
+                _settle(page, short_wait_ms=GOTO_SALVAGE_WAIT_MS)
+                if _wait_for_tables(page, GOTO_SALVAGE_WAIT_MS):
+                    return response
+            last_exc = first_wait_error
             # Keep the per-attempt error names: a mix of, say, connection
             # resets and timeouts points at a firewall, while uniform timeouts
             # point at a stalled server. The summary carries this into
             # failure_report.json, which is the only failure evidence the CI
             # artifact keeps.
-            attempt_errors.append(type(exc).__name__)
+            attempt_errors.append(type(first_wait_error).__name__)
             continue
 
         last_exc = None
         attempt_errors = []
-        status = response.status if response is not None else None
-        if status == 429:
-            raise RateLimitedError("Portal returned HTTP 429; stopping to avoid overloading it.")
-        if status is not None and status >= 500 and attempt < GOTO_ATTEMPTS - 1:
-            continue
-        if status is not None and status >= 400:
-            raise ExtractionError(f"Portal returned HTTP {status} for the requested page.")
         _settle(page)
         return response
 
@@ -436,6 +559,136 @@ def _goto(page: Any, url: str, timeout_ms: int) -> Any:
             f"(errors: {detail}; last: {type(last_exc).__name__})."
         ) from last_exc
     return response
+
+
+#: Hosts that are never needed to render a table. A request to one of these can
+#: hang for minutes (ad blockers, tracker outages, corporate DNS) and stall the
+#: page's load event — which is exactly what made navigation time out while the
+#: HTML itself had already arrived. They are aborted, not waited on. The portal's
+#: own hosts are never in this list, and ``SMP_KEEP_THIRD_PARTY=1`` disables it.
+TRACKER_HOST_SUFFIXES = (
+    "google-analytics.com",
+    "googletagmanager.com",
+    "googlesyndication.com",
+    "doubleclick.net",
+    "facebook.net",
+    "facebook.com",
+    "hotjar.com",
+    "hotjar.io",
+    "clarity.ms",
+    "mixpanel.com",
+    "segment.io",
+    "segment.com",
+    "amplitude.com",
+    "sentry.io",
+    "newrelic.com",
+    "nr-data.net",
+    "intercom.io",
+    "crisp.chat",
+    "tawk.to",
+    "zendesk.com",
+    "cloudflareinsights.com",
+    "quantserve.com",
+    "scorecardresearch.com",
+)
+
+
+def is_tracker_request(url: str, portal_host: str, keep_third_party: bool = False) -> bool:
+    """True when ``url`` may be blocked without affecting table extraction."""
+    if keep_third_party:
+        return False
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except Exception:
+        return False
+    if not host:
+        return False
+    portal = (portal_host or "").lower()
+    if portal and (host == portal or host.endswith("." + portal)):
+        return False
+    return any(host == suffix or host.endswith("." + suffix) for suffix in TRACKER_HOST_SUFFIXES)
+
+
+def _install_tracker_router(context: Any, base_url: str) -> str:
+    """Abort tracker requests in a browser context; return what was installed.
+
+    Returns a short description for the run log, or ``""`` when disabled or
+    unsupported. Routing failures are ignored: the extractor must still run on a
+    Playwright build without ``context.route``.
+    """
+    keep = os.environ.get("SMP_KEEP_THIRD_PARTY", "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+    if keep:
+        return ""
+    portal_host = urlsplit(base_url).hostname or ""
+
+    def _handler(route: Any) -> None:
+        try:
+            url = route.request.url
+        except Exception:
+            url = ""
+        if is_tracker_request(url, portal_host):
+            try:
+                route.abort()
+                return
+            except Exception:
+                pass
+        try:
+            route.continue_()
+        except Exception:
+            pass
+
+    try:
+        context.route("**/*", _handler)
+    except Exception:
+        return ""
+    return f"blocking third-party tracker requests for {portal_host or 'the portal'}"
+
+
+def _same_document(page: Any, url: str) -> bool:
+    """True when the page's current main-frame URL is ``url`` (ignoring query)."""
+    try:
+        current = urlsplit(str(page.url or ""))
+    except Exception:
+        return False
+    target = urlsplit(url)
+    return (
+        current.scheme == target.scheme
+        and current.netloc == target.netloc
+        and current.path.rstrip("/") == target.path.rstrip("/")
+    )
+
+
+def _response_status(response: Any) -> int | None:
+    try:
+        status = getattr(response, "status", None)
+    except Exception:
+        return None
+    try:
+        return int(status) if status is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _current_response_status(page: Any) -> int | None:
+    """Status of the live document, for helpers that return no response object."""
+    try:
+        response = page.evaluate(
+            """() => {
+              const entry = performance.getEntriesByType('navigation')[0];
+              return entry ? Number(entry.responseStatus) || 0 : 0;
+            }"""
+        )
+    except Exception:
+        return None
+    try:
+        status = int(response or 0)
+    except (TypeError, ValueError):
+        return None
+    return status or None
 
 
 def _submit_login(page: Any, non_interactive: bool) -> None:
@@ -508,6 +761,15 @@ def _capture_tables(
     table_map: dict[tuple[str, str, tuple[str, ...]], ExtractedTable],
     context: str,
 ) -> None:
+    # Only the requested school's document may be read. If the browser is still
+    # showing another page (a slow swap, a redirect, a re-render), capturing
+    # here would attribute foreign rows to this EMIS code; the caller's retry
+    # loop re-navigates instead.
+    if not _is_detail_path(page.url, result.emis_code):
+        raise ExtractionError(
+            "Refusing to capture tables: the page is no longer the requested "
+            f"school detail page ({urlsplit(page.url).path or 'unknown path'})."
+        )
     snapshots = page.evaluate(TABLE_SNAPSHOT_JS)
     for snapshot in snapshots:
         # Hidden tab panels keep whatever was rendered last; capturing them would
@@ -848,6 +1110,20 @@ def _tag_view_pagers(page: Any, result: SchoolResult, context: str) -> None:
         table.pages_captured = max(1, len(page_states))
 
 
+def _has_capture_warnings(warnings: list[str]) -> bool:
+    """True when a warning describes a UI control that could not be driven.
+
+    Retry notes are excluded: they describe a recovered failure, not a gap.
+    """
+    return any(
+        "Could not activate" in warning
+        or "did not change the rendered tables" in warning
+        or "Stopped expanding sections" in warning
+        or "Stopped pagination after" in warning
+        for warning in warnings
+    )
+
+
 def _report_incomplete(result: SchoolResult) -> None:
     """Warn (and later downgrade status) for every short capture."""
     for table in result.incomplete_tables:
@@ -1044,11 +1320,25 @@ def _extract_school(
     timeout_ms: int,
 ) -> None:
     detail_page_url = result.url
+    target_url = detail_page_url
     _goto(page, detail_page_url, timeout_ms)
     if _visible_password(page):
         raise AuthenticationError("The portal requested a new sign-in while processing a school.")
     if not _is_detail_path(page.url, result.emis_code):
-        raise ExtractionError("The portal did not remain on the requested school detail page.")
+        # A navigation can complete while the previous document is still the
+        # committed one (the response arrived but the browser has not swapped
+        # it in yet). Retrying here is cheaper — and safer — than capturing
+        # another school's tables under this EMIS code.
+        for attempt in range(2):
+            page.wait_for_timeout(1000 + 1000 * attempt)
+            _goto(page, target_url, timeout_ms)
+            if _is_detail_path(page.url, result.emis_code):
+                break
+    if not _is_detail_path(page.url, result.emis_code):
+        raise ExtractionError(
+            "The portal did not remain on the requested school detail page "
+            f"(landed on {urlsplit(page.url).path or 'an unknown page'})."
+        )
 
     try:
         result.page_title = page.title()
@@ -1130,6 +1420,12 @@ def _extract_school(
         result.status = "no_tables"
     elif result.incomplete_tables:
         result.status = "incomplete"
+    elif _has_capture_warnings(result.warnings):
+        # Every table reached the portal's own row total, so the data is whole;
+        # only a UI control could not be activated. Calling this ``ok`` hid real
+        # portal drift, and calling it ``incomplete`` failed runs whose export
+        # was actually complete. It is neither, so it has its own status.
+        result.status = "unstable"
     else:
         result.status = "ok"
     if not result.tables:
@@ -1163,6 +1459,9 @@ def extract_schools(
         try:
             browser = playwright.chromium.launch(headless=headless)
             context = browser.new_context()
+            blocked_note = _install_tracker_router(context, base_url)
+            if blocked_note:
+                print(f"Navigation hardening: {blocked_note}.", flush=True)
             page = context.new_page()
         except Exception as exc:
             if context is not None:
@@ -1203,20 +1502,65 @@ def extract_schools(
                 if index and delay_seconds > 0:
                     time.sleep(delay_seconds)
 
-                try:
-                    _extract_school(page, result, max_pages, timeout_ms)
-                except RateLimitedError as exc:
-                    result.status = "error"
-                    result.error = str(exc)
+                # One school's transient failure must not cost the whole run its
+                # bundle. Retry just that school before recording an error, and
+                # start each attempt from a clean page: a half-navigated page
+                # is the most common reason a retry repeats the same failure.
+                last_exc: Exception | None = None
+                for attempt in range(SCHOOL_ATTEMPTS):
+                    if attempt:
+                        time.sleep(SCHOOL_RETRY_DELAY_SECONDS * attempt)
+                        try:
+                            page.goto("about:blank", timeout=min(timeout_ms, 10000))
+                        except Exception:
+                            pass
+                        result.tables = []
+                        result.warnings = []
+                        # Record the retry on the result itself: it survives
+                        # into run_manifest.json, so a recovered stall is
+                        # visible instead of silently vanishing.
+                        result.warnings.append(
+                            f"Retried after attempt {attempt} failed "
+                            f"({type(last_exc).__name__ if last_exc else 'unknown error'})."
+                        )
+                    try:
+                        _extract_school(page, result, max_pages, timeout_ms)
+                        last_exc = None
+                        break
+                    except AuthenticationError as exc:
+                        if _visible_password(page):
+                            # Sign-in genuinely lost: retrying cannot help, and
+                            # the caller stops the whole run.
+                            last_exc = exc
+                            break
+                        # Some portals bounce a session cookie once; the page
+                        # came back as a redirect, not a login form. Re-entering
+                        # the detail page is worth one more try.
+                        last_exc = exc
+                    except RateLimitedError as exc:
+                        # Rate limiting only gets worse when retried.
+                        last_exc = exc
+                        break
+                    except Exception as exc:
+                        last_exc = exc
+
+                if last_exc is None:
+                    outcomes.append(result)
+                    continue
+                result.status = "error"
+                if isinstance(last_exc, RateLimitedError):
+                    result.error = str(last_exc)
                     stop_reason = "Stopped after the portal rate-limited the session."
-                except AuthenticationError as exc:
-                    result.status = "error"
-                    result.error = str(exc)
+                elif isinstance(last_exc, AuthenticationError):
+                    result.error = str(last_exc)
                     stop_reason = "Stopped because the authenticated session was no longer available."
-                except Exception as exc:
-                    result.status = "error"
-                    message = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
-                    result.error = f"{type(exc).__name__}: {message[:300]}"
+                else:
+                    message = (
+                        str(last_exc).splitlines()[0]
+                        if str(last_exc)
+                        else type(last_exc).__name__
+                    )
+                    result.error = f"{type(last_exc).__name__}: {message[:300]}"
                 outcomes.append(result)
         finally:
             context.close()

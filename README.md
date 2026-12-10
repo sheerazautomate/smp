@@ -78,11 +78,18 @@ Each run creates a timestamped folder under `exports/` containing:
 
 Each table also records completeness: `rows captured`, `rows expected (portal)`,
 `rows missing`, and `pages captured / expected`. A school whose tables did not
-reach the portal's own row totals is reported with status **`incomplete`** rather
-than `ok`, prints a warning, and makes the CLI exit non-zero — so an incomplete
-export is never mistaken for a finished one. The same fields appear in
-`run_manifest.json` (`rows_expected`, `rows_missing`, `complete`,
-`pages_captured`, `pages_expected`, `pager_kind`).
+reach the portal's own row totals is reported with status **`incomplete`**, prints
+a warning, and makes the CLI exit non-zero — so an incomplete export is never
+mistaken for a finished one. The same fields appear in `run_manifest.json`
+(`rows_expected`, `rows_missing`, `complete`, `pages_captured`, `pages_expected`,
+`pager_kind`).
+
+A third status, **`unstable`**, covers a complete capture whose portal controls
+were flaky: every table reached the row total the portal reported, but a tab or
+pager control could not be activated (usually because the "show all" length
+selector had already rendered the table). The data is whole, so the CLI exits
+zero and the Sheets sync accepts the bundle, while the warning stays in the
+manifest and in the run summary.
 
 The workbook writes portal values as explicit text cells, preserving leading zeros and preventing values from being interpreted as Excel formulas. CSV has no cell types, so formula-like values are prefixed with an apostrophe to reduce spreadsheet formula-injection risk; use the workbook when exact displayed values are required. No HTML snapshots, screenshots, or browser storage state are saved.
 
@@ -180,13 +187,29 @@ fail the job with a clear message and commit nothing.
 
 ### When a run fails
 
-Navigation to the portal is retried three times with growing backoff, and a
-"Portal preflight check" step probes the site with `curl` before extraction, so
+Navigation is judged on the **response**, not on a load state. The portal's pages
+pull in third-party analytics that can hang for minutes from a runner, and a
+`domcontentloaded` wait used to burn the whole 45-second timeout and fail the run
+even though the HTML — and every table — had already arrived. Now a navigation is
+tried for a short window (bounded, and independent of `--timeout`); a committed
+2xx document that is still loading its sub-resources is accepted, settled, and
+checked for rendered tables, and only a page that never commits is treated as a
+failure. Requests to known tracker hosts are aborted in the browser context for
+the same reason (`SMP_KEEP_THIRD_PARTY=1` disables that if a portal needs one).
+
+A single navigation is retried three times with growing backoff, and each
+**school** is retried up to three times from a clean `about:blank` page, so one
+flaky school no longer costs the run its bundle. 429 and other 4xx answers still
+fail fast, and rate limiting or a lost session stops the run instead of retrying.
+
+A "Portal preflight check" step probes the site with `curl` before extraction, so
 the run summary immediately says whether the portal answered the runner at all.
-If the extractor still cannot finish, it writes a `failure_report.json` into
-the run's `smp-export-<run_id>` artifact (error type and message, requested
-codes, timestamp) and the failure step repeats it as a run annotation. The
-report is never committed into `data/exports` — only complete bundles are.
+If the extractor still cannot produce a bundle (exit 2), the workflow retries the
+whole run once after 30 s before giving up. If it still cannot finish, it writes
+a `failure_report.json` into the run's `smp-export-<run_id>` artifact (error type
+and message, requested codes, timestamp) and the failure step repeats it as a run
+annotation. The report is never committed into `data/exports` — only complete
+bundles are.
 
 `.github/workflows/checks.yml` runs the unit tests on every push and pull request.
 

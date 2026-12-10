@@ -273,7 +273,10 @@ def load_bundle(bundle: Path) -> tuple[list[SchoolTables], dict[str, Any]]:
 
     schools: list[SchoolTables] = []
     for result in manifest.get("results", []):
-        if result.get("status") != "ok":
+        # ``unstable`` means every table reached the portal's own row totals but
+        # a UI control could not be activated (a warning, not missing data), so
+        # it is a complete bundle and may be synced. Anything else is partial.
+        if result.get("status") not in {"ok", "unstable"}:
             raise ValueError(
                 f"school {result.get('emis_code')} finished with status "
                 f"{result.get('status')!r}: refusing to sync a partial bundle"
