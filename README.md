@@ -85,11 +85,17 @@ mistaken for a finished one. The same fields appear in `run_manifest.json`
 `pager_kind`).
 
 A third status, **`unstable`**, covers a complete capture whose portal controls
-were flaky: every table reached the row total the portal reported, but a tab or
-pager control could not be activated (usually because the "show all" length
-selector had already rendered the table). The data is whole, so the CLI exits
-zero and the Sheets sync accepts the bundle, while the warning stays in the
-manifest and in the run summary.
+were flaky: every table reached the row total the portal reported, but a pager
+or collapse control could not be activated (usually because the "show all"
+length selector had already rendered the table). The data is whole, so the CLI
+exits zero and the Sheets sync accepts the bundle, while the warning stays in
+the manifest and in the run summary.
+
+A **tab** that cannot be opened is different: its panel's tables were never
+captured, so the school is `incomplete` even when every captured table reached
+its own row total. Those tabs are listed in `uncaptured_views` in
+`run_manifest.json`, and the run fails, so a five-table export where the portal
+shows six can never pass as finished.
 
 The workbook writes portal values as explicit text cells, preserving leading zeros and preventing values from being interpreted as Excel formulas. CSV has no cell types, so formula-like values are prefixed with an apostrophe to reduce spreadsheet formula-injection risk; use the workbook when exact displayed values are required. No HTML snapshots, screenshots, or browser storage state are saved.
 
