@@ -130,6 +130,29 @@ class WorkflowFileTests(unittest.TestCase):
         self.assertIn("Fail the run if any school was incomplete", text)
         self.assertIn("exit 1", text.split("Fail the run if any school was incomplete")[1])
 
+    def test_a_hard_extraction_failure_is_retried_once(self):
+        """Exit 2 (no bundle at all) used to end the run on the first stall.
+
+        The extractor retries navigation and each school internally; this step
+        retries the whole run once more so a bad few minutes on the portal's
+        side cannot leave a red workflow with nothing to show.
+        """
+        text = (WORKFLOW_DIR / "smp-extract.yml").read_text(encoding="utf-8")
+        step = text.split("- name: Extract tables", 1)[1].split("- name:", 1)[0]
+        self.assertIn("ATTEMPTS=2", step)
+        self.assertIn('if [ "${STATUS}" -ne 2 ]', step)
+        self.assertIn("python -m smp_extractor \"${ARGS[@]}\"", step)
+        # The retry must clear the previous attempt's failure report, or the
+        # artifact uploads a stale reason for a successful run.
+        self.assertIn("rm -rf", step)
+
+    def test_unstable_is_treated_as_a_complete_export(self):
+        """A complete capture with flaky controls must not fail the run."""
+        text = (REPO / "smp_extractor" / "cli.py").read_text(encoding="utf-8")
+        self.assertIn('frozenset({"ok", "unstable"})', text)
+        plan = (REPO / "sheets" / "plan.py").read_text(encoding="utf-8")
+        self.assertIn('{"ok", "unstable"}', plan)
+
     def test_chromium_and_pip_are_cached(self):
         """Re-downloading Chromium every run was the main avoidable cost."""
         text = (WORKFLOW_DIR / "smp-extract.yml").read_text(encoding="utf-8")

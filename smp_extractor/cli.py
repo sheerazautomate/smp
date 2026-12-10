@@ -7,8 +7,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from .collector import DEFAULT_BASE_URL, DEFAULT_CODES, ExtractionError, extract_schools
+from . import __version__
+from .collector import (
+    DEFAULT_BASE_URL,
+    DEFAULT_CODES,
+    ExtractionError,
+    extract_schools,
+)
 from .exporters import TOOL_VERSION, write_export_bundle
+
+#: Statuses that mean "a complete bundle". ``unstable`` is a complete capture
+#: whose portal controls were flaky; the warnings remain in the manifest.
+COMPLETE_STATUSES = frozenset({"ok", "unstable"})
 
 
 def _validate_codes(codes: list[str]) -> list[str]:
@@ -88,7 +98,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not prompt; read SMP_USERNAME and SMP_PASSWORD from the environment.",
     )
-    parser.add_argument("--version", action="version", version="%(prog)s 0.1.0")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     return parser
 
 
@@ -191,4 +201,8 @@ def main(argv: list[str] | None = None) -> int:
         return 130
 
     _print_results(results, output_dir)
-    return 0 if all(result.status == "ok" for result in results) else 1
+    # ``unstable`` means the data is whole but a UI control could not be driven
+    # (the table was still completed through another path). Failing the run on
+    # that made complete exports look broken; the warning stays in the manifest
+    # and in the printout above.
+    return 0 if all(result.status in COMPLETE_STATUSES for result in results) else 1

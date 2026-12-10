@@ -14,7 +14,7 @@ from openpyxl.utils import get_column_letter
 
 from .models import ExtractedTable, SchoolResult
 
-TOOL_VERSION = "0.1.0"
+TOOL_VERSION = "0.1.1"
 
 
 def _slug(value: str, fallback: str = "table") -> str:

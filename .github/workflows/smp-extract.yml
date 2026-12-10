@@ -209,16 +209,38 @@ jobs:
             ARGS+=(--codes "${CODES[@]}")
           fi
           printf 'Running: python -m smp_extractor %s\n' "${ARGS[*]}"
-          # Exit code 1 means at least one school was not fully captured. Keep the
-          # bundle (it still gets published and uploaded) but fail the job so a
-          # partial export can never look green.
-          set +e
-          python -m smp_extractor "${ARGS[@]}"
-          STATUS=$?
-          set -e
+
+          # Exit code 2 means no bundle at all: the portal was unreachable,
+          # sign-in failed, or the run crashed. The extractor already retries
+          # navigation and each school individually, so a second *whole-run*
+          # attempt here is the last line of defence against a bad few minutes
+          # on the portal's side — the previous behaviour turned a single stalled
+          # navigation into a red workflow with nothing to show for it.
+          #
+          # Exit code 1 means a bundle *was* produced but at least one school is
+          # incomplete. That is deliberately not retried and deliberately fails
+          # the job, so a partial export can never look green.
+          ATTEMPTS=2
+          STATUS=2
+          for attempt in $(seq 1 "${ATTEMPTS}"); do
+            if [ "${attempt}" -gt 1 ]; then
+              echo "::warning::The extractor produced no bundle; retrying the whole run (attempt ${attempt} of ${ATTEMPTS}) after 30 s."
+              sleep 30
+              # A failed attempt may have left a failure_report.json behind;
+              # clear the scratch directory so the artifact is unambiguous.
+              rm -rf "${STAGING_DIR:?}"/*.json "${STAGING_DIR:?}"/*.xlsx "${STAGING_DIR:?}"/csv 2>/dev/null || true
+            fi
+            set +e
+            python -m smp_extractor "${ARGS[@]}"
+            STATUS=$?
+            set -e
+            if [ "${STATUS}" -ne 2 ]; then
+              break
+            fi
+          done
           echo "EXTRACT_EXIT=${STATUS}" >> "$GITHUB_ENV"
           if [ "${STATUS}" -eq 2 ]; then
-            echo "::error::The extractor could not complete (exit 2): the portal was unreachable, sign-in failed, or the run crashed. No export bundle was produced. See the Portal preflight check above and the failure_report.json in the uploaded artifact."
+            echo "::error::The extractor could not complete (exit 2) after ${ATTEMPTS} attempts: the portal was unreachable, sign-in failed, or the run crashed. No export bundle was produced. See the Portal preflight check above and the failure_report.json in the uploaded artifact."
             echo "EXTRACT_INCOMPLETE=1" >> "$GITHUB_ENV"
           elif [ "${STATUS}" -ne 0 ]; then
             echo "::warning::The extractor reported incomplete or failed schools (exit ${STATUS}). Review the manifest's completeness columns."
