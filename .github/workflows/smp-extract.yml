@@ -253,12 +253,24 @@ jobs:
       - name: Publish the bundle into data/exports
         if: ${{ success() && env.PUBLISH == 'true' }}
         run: |
+          set +e
           python scripts/publish_exports.py \
             --source-dir "${STAGING_DIR}" \
             --data-root data/exports \
             --keep-last "${KEEP_LAST_INPUT}" \
             --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
             --summary-file "${GITHUB_STEP_SUMMARY}"
+          PUBLISH_STATUS=$?
+          set -e
+          if [ "${PUBLISH_STATUS}" -eq 3 ]; then
+            # Exit 3: the bundle captured no tables at all. Never let an empty
+            # export become "latest"; the extraction step already recorded that
+            # the schools failed.
+            echo "::error::The extraction captured no tables, so nothing was published. See the failure report above."
+            echo "EXTRACT_INCOMPLETE=1" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          exit "${PUBLISH_STATUS}"
 
       - name: Commit and push the export
         if: ${{ success() && env.PUBLISH == 'true' }}

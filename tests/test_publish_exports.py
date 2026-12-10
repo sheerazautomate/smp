@@ -6,6 +6,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from scripts import publish_exports  # noqa: E402
 from scripts.publish_exports import (  # noqa: E402
     build_entry,
     list_bundles,
@@ -204,3 +205,116 @@ class PublishExportsTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EmptyBundleTests(unittest.TestCase):
+    """A run that captured nothing must never become the published "latest".
+
+    On 2026-12-10 06:18 a bundle with zero tables for all six schools was
+    committed and indexed as the newest run; it had to be removed by hand.
+    """
+
+    def test_a_bundle_with_no_tables_is_refused(self):
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "staging" / "20261210_061840"
+            (source / "csv").mkdir(parents=True)
+            (source / "run_manifest.json").write_text(
+                json.dumps(
+                    {
+                        "results": [
+                            {"emis_code": "32230155", "table_count": 0, "row_count": 0},
+                            {"emis_code": "32230183", "table_count": 0, "row_count": 0},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            code = publish_exports.main(
+                [
+                    "--source-dir",
+                    str(Path(tmp) / "staging"),
+                    "--data-root",
+                    str(Path(tmp) / "data"),
+                ]
+            )
+            self.assertEqual(code, 3)
+            self.assertFalse((Path(tmp) / "data" / "20261210_061840").exists())
+
+    def test_a_bundle_with_one_table_is_published(self):
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "staging" / "20261210_070000"
+            (source / "csv").mkdir(parents=True)
+            (source / "run_manifest.json").write_text(
+                json.dumps(
+                    {
+                        "results": [
+                            {"emis_code": "32230155", "table_count": 6, "row_count": 100},
+                            {"emis_code": "32230183", "table_count": 0, "row_count": 0},
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            code = publish_exports.main(
+                [
+                    "--source-dir",
+                    str(Path(tmp) / "staging"),
+                    "--data-root",
+                    str(Path(tmp) / "data"),
+                ]
+            )
+            self.assertEqual(code, 0)
+            self.assertTrue((Path(tmp) / "data" / "20261210_070000").exists())
+
+
+class DropEmptyBundlesTests(unittest.TestCase):
+    """Cleaning up an empty bundle that was already committed and indexed."""
+
+    def test_the_empty_bundle_and_its_index_entry_are_removed(self):
+        import json
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "data"
+            for run_id, tables in (("20261210_061840", 0), ("20261209_093207", 36)):
+                bundle = root / run_id
+                (bundle / "csv").mkdir(parents=True)
+                (bundle / "run_manifest.json").write_text(
+                    json.dumps(
+                        {
+                            "results": [
+                                {"emis_code": "32230155", "table_count": tables}
+                            ]
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+            (root / "index.json").write_text(
+                json.dumps(
+                    {
+                        "latest": "20261210_061840",
+                        "runs": [
+                            {"run_id": "20261210_061840"},
+                            {"run_id": "20261209_093207"},
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            code = publish_exports.main(
+                ["--data-root", str(root), "--drop-empty"]
+            )
+            self.assertEqual(code, 0)
+            self.assertFalse((root / "20261210_061840").exists())
+            self.assertTrue((root / "20261209_093207").exists())
+            index = json.loads((root / "index.json").read_text(encoding="utf-8"))
+            self.assertEqual(index["latest"], "20261209_093207")
+            self.assertEqual(index["run_count"], 1)
+            self.assertEqual([r["run_id"] for r in index["runs"]], ["20261209_093207"])
