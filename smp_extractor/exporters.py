@@ -194,6 +194,7 @@ def write_export_bundle(
             "row_count": result.row_count,
             "rows_expected": result.rows_expected,
             "incomplete_table_count": len(result.incomplete_tables),
+            "uncaptured_views": list(result.uncaptured_views),
             "warnings": list(result.warnings),
             "error": result.error,
             "tables": [],

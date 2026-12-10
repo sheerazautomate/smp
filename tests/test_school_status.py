@@ -86,6 +86,23 @@ class StatusTests(unittest.TestCase):
             any("Incomplete table capture" in warning for warning in result.warnings)
         )
 
+    def test_a_tab_that_could_not_be_opened_is_incomplete(self):
+        """The portal showed 6 tables per school; a 5-table export is a gap.
+
+        On 2026-12-10 06:27 every school reported "Could not activate or verify
+        tab: Biscuit" and shipped 5 tables; the run was green because the
+        missing view was only a warning.
+        """
+        result = SchoolResult(emis_code="32230155", url="https://portal.example")
+        result.tables = [_complete_table()]
+        result.uncaptured_views = ["Biscuit"]
+        _report_incomplete(result)
+        self.assertTrue(
+            any("could not be opened" in warning for warning in result.warnings)
+        )
+        status = "incomplete" if (result.incomplete_tables or result.uncaptured_views) else "ok"
+        self.assertEqual(status, "incomplete")
+
     def test_a_clean_capture_is_ok(self):
         result = SchoolResult(emis_code="32230155", url="https://portal.example")
         result.tables = [_complete_table()]
