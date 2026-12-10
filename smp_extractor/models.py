@@ -89,6 +89,10 @@ class SchoolResult:
     tables: list[ExtractedTable] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     error: str = ""
+    #: Tabs/views that could not be opened. Their tables are missing from this
+    #: school, so the capture is incomplete even if every captured table
+    #: reached its own row total.
+    uncaptured_views: list[str] = field(default_factory=list)
 
     @property
     def row_count(self) -> int:

@@ -26,6 +26,13 @@ TAB_SELECTOR = (
     '[data-toggle="tab"], [data-toggle="pill"]'
 )
 
+#: Content switchers that are plain buttons/links, not declared tabs: the
+#: portal's Milk/Biscuit pair is ``<button id="tab-milk">``. Used together with
+#: TAB_SELECTOR when clicking a known tab label.
+TAB_LIKE_SELECTOR = (
+    '[id*="tab" i], [class*="nav-link" i], [class*="btn-group" i] > button'
+)
+
 PAGER_INFO_JS = r"""() => {
   // Report *structure* only; text parsing and page math live in Python so they
   // can be unit-tested without a browser. One record per <table>.
@@ -954,23 +961,40 @@ def _click_tab(
 
     try:
         # Match on the tab's label/href instead of a positional index: the DOM
-        # can re-render between inspection and click, shifting indices.
-        locator = page.locator(TAB_SELECTOR).filter(
+        # can re-render between inspection and click, shifting indices. The
+        # portal's Milk/Biscuit switch can be a declared tab *or* the tab-like
+        # button pair, so both selector families are searched.
+        locator = page.locator(f"{TAB_SELECTOR}, {TAB_LIKE_SELECTOR}").filter(
             has_text=label if label != "unnamed tab" else None
         ).first
         if locator.count() == 0 or not locator.is_visible():
             return False, label
         active_state = locator.evaluate(
             "el => el.getAttribute('aria-selected') === 'true' || "
+            "el.getAttribute('aria-pressed') === 'true' || "
             "el.classList.contains('active') || "
             "!!(el.parentElement && el.parentElement.classList.contains('active'))"
         )
         if not active_state:
             before_digest = page.evaluate(PAGE_DIGEST_JS)
-            locator.click(timeout=min(timeout_ms, 6000))
+            try:
+                locator.click(timeout=min(timeout_ms, 6000))
+            except Exception:
+                # A covered or mid-re-render control still accepts a DOM click;
+                # the previous code gave up here and silently lost the panel's
+                # tables (the 2026-12-10 export shipped 5 tables per school).
+                clicked = locator.evaluate(
+                    "el => { el.click(); return true; }"
+                )
+                if not clicked:
+                    raise
             _settle(page, short_wait_ms=350)
             if page.evaluate(PAGE_DIGEST_JS) == before_digest:
-                return False, label
+                # The click produced no render change; one more settle window
+                # for a slow panel swap before declaring the tab unusable.
+                page.wait_for_timeout(1200)
+                if page.evaluate(PAGE_DIGEST_JS) == before_digest:
+                    return False, label
         if not _is_detail_path(page.url, code):
             _goto(page, detail_page_url, timeout_ms)
             return False, label
@@ -1178,13 +1202,18 @@ def _activate_view(
         if element is None:
             return label, False
         before_digest = page.evaluate(PAGE_DIGEST_JS)
-        element.click(timeout=min(timeout_ms, 6000))
+        try:
+            element.click(timeout=min(timeout_ms, 6000))
+        except Exception:
+            # The control may be covered by an overlay or mid-re-render; a DOM
+            # click is exactly what a person's click ends up doing anyway.
+            element.evaluate("el => el.click()")
         _settle(page, short_wait_ms=400)
         after_digest = page.evaluate(PAGE_DIGEST_JS)
         if after_digest == before_digest and not view.get("active"):
             # Clicking must change what is rendered. A no-op click would make the
             # next capture attribute this panel's rows to the other table.
-            page.wait_for_timeout(600)
+            page.wait_for_timeout(1200)
             if page.evaluate(PAGE_DIGEST_JS) == before_digest:
                 return label, False
     except Exception:
@@ -1259,6 +1288,11 @@ def _report_incomplete(result: SchoolResult) -> None:
         result.warnings.append(
             f"Incomplete table capture: {table.title} "
             f"({table.row_count} of {table.rows_expected} rows)."
+        )
+    for label in result.uncaptured_views:
+        result.warnings.append(
+            f"Incomplete capture: the tab {label!r} could not be opened, so its "
+            "tables were not exported."
         )
 
 
@@ -1517,7 +1551,11 @@ def _extract_school(
             page, view, detail_page_url, result.emis_code, timeout_ms
         )
         if not clicked:
+            # The tab's panel holds at least one table that was never captured.
+            # Treating this as a mere warning shipped a 5-table export where the
+            # portal showed 6 (2026-12-10 06:27), so it is a data gap.
             result.warnings.append(f"Could not activate or verify tab: {label}.")
+            result.uncaptured_views.append(label)
             continue
         context = f"tab: {label}"
         contexts[context] = view
@@ -1556,7 +1594,7 @@ def _extract_school(
     _report_incomplete(result)
     if not result.tables:
         result.status = "no_tables"
-    elif result.incomplete_tables:
+    elif result.incomplete_tables or result.uncaptured_views:
         result.status = "incomplete"
     elif _has_capture_warnings(result.warnings):
         # Every table reached the portal's own row total, so the data is whole;
@@ -1654,6 +1692,7 @@ def extract_schools(
                             pass
                         result.tables = []
                         result.warnings = []
+                        result.uncaptured_views = []
                         # Record the retry on the result itself: it survives
                         # into run_manifest.json, so a recovered stall is
                         # visible instead of silently vanishing.
