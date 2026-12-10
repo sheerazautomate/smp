@@ -1,8 +1,34 @@
 {
-  "updated_at_utc": "2026-12-10T06:18:40+00:00",
-  "latest": "20261209_093207",
-  "run_count": 28,
+  "updated_at_utc": "2026-12-10T06:27:12+00:00",
+  "latest": "20261210_062712",
+  "run_count": 29,
   "runs": [
+    {
+      "run_id": "20261210_062712",
+      "path": "data/exports/20261210_062712",
+      "generated_at_utc": "2026-12-10T06:27:12+00:00",
+      "tool_version": "0.1.1",
+      "base_url": "https://smp26.pesrp.edu.pk",
+      "requested_codes": [
+        "32230155",
+        "32230183",
+        "32230566",
+        "32230576",
+        "32230763",
+        "32230764"
+      ],
+      "statuses": {
+        "32230155": "unstable",
+        "32230183": "unstable",
+        "32230566": "unstable",
+        "32230576": "unstable",
+        "32230763": "unstable",
+        "32230764": "unstable"
+      },
+      "table_count": 30,
+      "row_count": 575,
+      "workflow_run_url": "https://github.com/sheerazautomate/smp/actions/runs/48486677049"
+    },
     {
       "run_id": "20261209_093207",
       "path": "data/exports/20261209_093207",
