@@ -691,6 +691,47 @@ def _current_response_status(page: Any) -> int | None:
     return status or None
 
 
+#: Selectors for a login form's submit control, most specific first. The portal,
+#: and the Bootstrap/Laravel scaffolding around it, has used all of these.
+SUBMIT_SELECTORS = (
+    'button[type="submit"]:visible',
+    'input[type="submit"]:visible',
+    "form button:visible",
+    "[class*=login] button:visible",
+    "[class*=signin] button:visible",
+    "button:visible",
+)
+
+
+def _fill_field(field: Any, value: str) -> None:
+    """Fill a field the way a keyboard would, tolerating a re-rendering form.
+
+    ``fill`` fails when the element is detached or not yet actionable (a form
+    that renders its handlers late). ``type``/JS assignment are progressively
+    less faithful but keep sign-in working when the field is only briefly
+    unstable.
+    """
+    try:
+        field.fill(value, timeout=5000)
+        return
+    except Exception:
+        pass
+    try:
+        field.click(timeout=3000)
+        field.type(value, delay=20, timeout=8000)
+        return
+    except Exception:
+        pass
+    field.evaluate(
+        """(element, value) => {
+          element.value = value;
+          element.dispatchEvent(new Event('input', { bubbles: true }));
+          element.dispatchEvent(new Event('change', { bubbles: true }));
+        }""",
+        value,
+    )
+
+
 def _submit_login(page: Any, non_interactive: bool) -> None:
     password_field = page.locator('input[type="password"]:visible').first
     username_field = _find_username_field(page, password_field)
@@ -701,29 +742,75 @@ def _submit_login(page: Any, non_interactive: bool) -> None:
 
     username, password = _get_credentials(non_interactive)
     try:
-        username_field.fill(username)
-        password_field.fill(password)
+        _fill_field(username_field, username)
+        _fill_field(password_field, password)
     except Exception as exc:
         raise AuthenticationError("Could not fill the detected login form.") from exc
 
-    submit = page.locator('button[type="submit"]:visible, input[type="submit"]:visible').first
-    try:
-        if submit.count() > 0:
-            submit.click(timeout=5000)
-        else:
-            login_button = page.get_by_role("button", name=re.compile(r"log\s*in|sign\s*in|submit", re.I)).first
-            if login_button.count() > 0 and login_button.is_visible():
-                login_button.click(timeout=5000)
-            else:
-                password_field.press("Enter")
-    except Exception as exc:
-        raise AuthenticationError("Could not submit the detected login form.") from exc
+    # Submit through whatever the form offers. The old code clicked one
+    # `button[type=submit]` and gave up when *that click* timed out, even
+    # though pressing Enter, or a plain form submit, would have signed in.
+    attempts: list[str] = []
+    submitted = False
+    for selector in SUBMIT_SELECTORS:
+        try:
+            control = page.locator(selector).first
+            if control.count() == 0 or not control.is_visible():
+                continue
+        except Exception:
+            continue
+        try:
+            control.click(timeout=5000)
+            submitted = True
+            break
+        except Exception as exc:  # noqa: PERF203 - one control at a time
+            attempts.append(f"{selector}: {type(exc).__name__}")
+
+    if not submitted:
+        # Enter in the password field is what a person would do, and it works
+        # even when the submit control is covered by an overlay.
+        try:
+            password_field.press("Enter", timeout=5000)
+            submitted = True
+        except Exception as exc:
+            attempts.append(f"Enter: {type(exc).__name__}")
+
+    if not submitted:
+        # Last resort: submit the enclosing form directly. No click, no
+        # actionability check, nothing to time out.
+        try:
+            submitted = bool(
+                page.evaluate(
+                    """() => {
+                      const input = document.querySelector('input[type="password"]');
+                      const form = input && input.closest('form');
+                      if (!form) return false;
+                      if (typeof form.requestSubmit === 'function') form.requestSubmit();
+                      else form.submit();
+                      return true;
+                    }"""
+                )
+            )
+        except Exception as exc:
+            attempts.append(f"form submit: {type(exc).__name__}")
+
+    if not submitted:
+        detail = "; ".join(attempts) or "no submit control was found"
+        raise AuthenticationError(
+            f"Could not submit the detected login form ({detail})."
+        )
 
     _settle(page, short_wait_ms=700)
     if _visible_password(page):
         raise AuthenticationError(
             "The portal still shows a password field after sign-in. Check the account details or portal response."
         )
+
+
+#: How many times the whole sign-in dance is attempted. A form that renders its
+#: handlers late can swallow the first submit without any error, and losing the
+#: entire run to that was the outcome of the 2026-12-10 failure.
+LOGIN_ATTEMPTS = 2
 
 
 def _ensure_authenticated(
@@ -734,25 +821,41 @@ def _ensure_authenticated(
     non_interactive: bool,
 ) -> None:
     target = detail_url(base_url, first_code)
-    _goto(page, target, timeout_ms)
+    last_error: AuthenticationError | None = None
 
-    if _visible_password(page):
-        _submit_login(page, non_interactive)
+    for attempt in range(LOGIN_ATTEMPTS):
+        if attempt:
+            time.sleep(SCHOOL_RETRY_DELAY_SECONDS)
+            try:
+                page.goto("about:blank", timeout=min(timeout_ms, 10000))
+            except Exception:
+                pass
         _goto(page, target, timeout_ms)
-    elif not _is_detail_path(page.url, first_code):
-        # Some portals redirect a protected detail URL to the landing page
-        # before exposing the login form there.
-        _goto(page, base_url, timeout_ms)
+
         if _visible_password(page):
             _submit_login(page, non_interactive)
             _goto(page, target, timeout_ms)
+        elif not _is_detail_path(page.url, first_code):
+            # Some portals redirect a protected detail URL to the landing page
+            # before exposing the login form there.
+            _goto(page, base_url, timeout_ms)
+            if _visible_password(page):
+                _submit_login(page, non_interactive)
+                _goto(page, target, timeout_ms)
 
-    if _visible_password(page):
-        raise AuthenticationError("The portal is still requesting a sign-in.")
-    if not _is_detail_path(page.url, first_code):
-        raise AuthenticationError(
-            "Could not reach the requested school detail page after sign-in."
-        )
+        if _visible_password(page):
+            last_error = AuthenticationError(
+                "The portal is still requesting a sign-in."
+            )
+            continue
+        if not _is_detail_path(page.url, first_code):
+            last_error = AuthenticationError(
+                "Could not reach the requested school detail page after sign-in."
+            )
+            continue
+        return
+
+    raise last_error or AuthenticationError("Could not sign in to the portal.")
 
 
 def _capture_tables(
