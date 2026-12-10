@@ -376,14 +376,52 @@ def _get_credentials(non_interactive: bool) -> tuple[str, str]:
     return username, password
 
 
-def _settle(page: Any, short_wait_ms: int = 350) -> None:
+#: How long a committed document may take to finish streaming its HTML. A
+#: ``commit``-based navigation returns while the body is still arriving, so
+#: capturing immediately after it found zero tables on a live run.
+DOM_READY_WAIT_MS = 15000
+#: How long to give the page to render its tables once the DOM is ready.
+TABLE_READY_WAIT_MS = 15000
+
+
+def _wait_for_dom(page: Any, timeout_ms: int = DOM_READY_WAIT_MS) -> bool:
+    """Wait for the HTML to be parsed (``DOMContentLoaded``-equivalent).
+
+    ``readyState`` reaching ``interactive`` means the whole document has been
+    parsed and jQuery/DataTables can initialise. Sub-resources may still be
+    loading; that is fine and is not waited on.
+    """
     try:
-        page.wait_for_load_state("domcontentloaded", timeout=2500)
+        page.wait_for_function(
+            "() => document.readyState !== 'loading'", timeout=timeout_ms
+        )
+        return True
+    except Exception:
+        return False
+
+
+def _wait_for_tables(page: Any, timeout_ms: int = TABLE_READY_WAIT_MS) -> bool:
+    """Wait until the page has rendered at least one table."""
+    try:
+        page.wait_for_selector("table", state="attached", timeout=timeout_ms)
     except Exception:
         pass
-    page.wait_for_timeout(short_wait_ms)
     try:
-        page.wait_for_load_state("networkidle", timeout=900)
+        return page.locator("table").count() > 0
+    except Exception:
+        return False
+
+
+def _settle(page: Any, short_wait_ms: int = 350) -> None:
+    """Finish rendering a committed page without waiting on sub-resources."""
+    dom_ready = _wait_for_dom(page)
+    page.wait_for_timeout(short_wait_ms)
+    # A page with no tables is either still building them (DataTables draws
+    # them after its own script loads) or genuinely empty; give it the window
+    # and let the caller decide.
+    try:
+        if page.locator("table").count() == 0 and dom_ready:
+            _wait_for_tables(page)
     except Exception:
         pass
 
@@ -467,18 +505,6 @@ def _page_has_content(page: Any) -> bool:
     """
     state = _page_document_state(page)
     return bool(state.get("body")) and str(state.get("readyState")) != "complete"
-
-
-def _wait_for_tables(page: Any, timeout_ms: int) -> bool:
-    """Wait for a rendered table, then for the DOM to stop growing."""
-    try:
-        page.wait_for_selector("table", state="attached", timeout=timeout_ms)
-    except Exception:
-        pass
-    try:
-        return page.locator("table").count() > 0
-    except Exception:
-        return False
 
 
 def _goto(page: Any, url: str, timeout_ms: int) -> Any:
@@ -1447,6 +1473,15 @@ def _extract_school(
         result.page_title = page.title()
     except Exception:
         result.page_title = ""
+
+    # A committed navigation returns before the body has finished streaming, so
+    # the tables may simply not exist yet. Wait for one before capturing; if it
+    # never appears this attempt fails and the caller retries the school. (A
+    # live run captured nothing at all for all six schools before this.)
+    if not _wait_for_tables(page, max(TABLE_READY_WAIT_MS, timeout_ms // 2)):
+        raise ExtractionError(
+            "The school detail page rendered no tables within the wait window."
+        )
 
     table_map: dict[tuple[str, str, tuple[str, ...]], ExtractedTable] = {}
     _capture_tables(page, result, table_map, "initial page state")

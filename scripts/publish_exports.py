@@ -93,6 +93,18 @@ def bundle_totals(manifest: dict[str, Any]) -> tuple[dict[str, str], int, int]:
     return statuses, table_count, row_count
 
 
+def bundle_has_no_data(bundle: Path) -> bool:
+    """True when the bundle captured no table at all (a failed extraction)."""
+    try:
+        manifest = load_manifest(bundle)
+    except (OSError, ValueError):
+        return True
+    results = [r for r in manifest.get("results") or [] if isinstance(r, dict)]
+    if not results:
+        return True
+    return all(int(result.get("table_count") or 0) == 0 for result in results)
+
+
 def repo_path(data_root: Path, bundle: Path) -> str:
     """Path recorded in the index, relative to the working directory when possible."""
     suffix = bundle.name
@@ -155,6 +167,45 @@ def update_index(
         encoding="utf-8",
     )
     return index
+
+
+def drop_empty_bundles(data_root: Path) -> list[Path]:
+    """Remove tracked bundles that captured no tables, and fix the index.
+
+    They can only be the residue of a failed extraction that was published
+    before empty bundles were refused; one of them sitting in ``data/exports``
+    makes "latest" point at an export with no data.
+    """
+    removed: list[Path] = []
+    for bundle in list_bundles(data_root):
+        if bundle_has_no_data(bundle):
+            shutil.rmtree(bundle)
+            removed.append(bundle)
+    if not removed:
+        return removed
+    index_path = data_root / INDEX_NAME
+    if index_path.is_file():
+        try:
+            index = json.loads(index_path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            return removed
+        if isinstance(index, dict):
+            gone = {bundle.name for bundle in removed}
+            runs = [
+                run
+                for run in index.get("runs") or []
+                if isinstance(run, dict) and str(run.get("run_id")) not in gone
+            ]
+            index["runs"] = runs
+            index["run_count"] = len(runs)
+            latest = str(index.get("latest") or "")
+            if latest in gone:
+                index["latest"] = str(runs[0].get("run_id") or "") if runs else ""
+            index_path.write_text(
+                json.dumps(index, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8",
+            )
+    return removed
 
 
 def prune_bundles(data_root: Path, keep_last: int) -> list[Path]:
@@ -260,6 +311,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Workflow run URL recorded in the index entry.",
     )
     parser.add_argument(
+        "--drop-empty",
+        action="store_true",
+        help="Remove tracked bundles that captured no tables, then refresh the index.",
+    )
+    parser.add_argument(
         "--summary-file",
         type=Path,
         default=None,
@@ -272,6 +328,14 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     data_root: Path = args.data_root
 
+    if args.drop_empty:
+        removed = drop_empty_bundles(data_root)
+        for bundle in removed:
+            print(f"Dropped empty bundle: {bundle}")
+        if not removed:
+            print("::notice::No empty bundles to drop.")
+        return 0
+
     bundle: Path | None = None
     if args.source_dir is not None:
         fresh = newest_bundle(args.source_dir)
@@ -280,6 +344,17 @@ def main(argv: list[str] | None = None) -> int:
                 "::notice::No completed export bundle was produced; nothing to publish."
             )
             return 0
+        # A bundle in which no school captured a single table is a failed run
+        # that happened to write a workbook. Publishing it would overwrite
+        # "latest" with an empty export and, worse, look like data. (This
+        # happened on 2026-12-10 06:18 and had to be cleaned up by hand.)
+        if bundle_has_no_data(fresh):
+            print(
+                "::warning::The newest bundle contains no tables for any school; "
+                "leaving data/exports untouched.",
+                file=sys.stderr,
+            )
+            return 3
         bundle = stage_bundle(fresh, data_root)
         print(f"Staged bundle: {bundle}")
     elif args.bundle is not None:
