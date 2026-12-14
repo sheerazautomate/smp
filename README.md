@@ -129,9 +129,13 @@ Python or Chromium install needed.
 | `keep_last` | `30` | How many bundles to retain in the repository |
 | `publish` | `true` | Commit the bundle back to the branch |
 
-A weekly `schedule` trigger (Mondays 03:00 UTC) is included; edit the `cron` line or
-delete the block if you only want on-demand runs. Concurrent runs on the same branch
-are serialised by a `concurrency` group, so two runs never race on the commit.
+A daily `schedule` trigger runs at 18:00 UTC (11:00 pm Pakistan Standard Time).
+GitHub Actions scheduled workflows run from the repository's default branch, so this
+schedule becomes active after the change is merged there. Concurrent runs on the same
+branch are serialised by a `concurrency` group, so two runs never race on the commit.
+The extraction retries failed or incomplete captures up to three total attempts; only
+a complete capture is published. The follow-up Sheets sync retries transient failures
+up to three times before marking the run failed.
 
 ### Caching (set up once, saves most of the run time)
 
