@@ -130,21 +130,20 @@ class WorkflowFileTests(unittest.TestCase):
         self.assertIn("Fail the run if any school was incomplete", text)
         self.assertIn("exit 1", text.split("Fail the run if any school was incomplete")[1])
 
-    def test_a_hard_extraction_failure_is_retried_once(self):
-        """Exit 2 (no bundle at all) used to end the run on the first stall.
-
-        The extractor retries navigation and each school internally; this step
-        retries the whole run once more so a bad few minutes on the portal's
-        side cannot leave a red workflow with nothing to show.
-        """
+    def test_extraction_retries_hard_failures_and_incomplete_captures(self):
+        """Retry up to three times and only publish a complete capture."""
         text = (WORKFLOW_DIR / "smp-extract.yml").read_text(encoding="utf-8")
         step = text.split("- name: Extract tables", 1)[1].split("- name:", 1)[0]
-        self.assertIn("ATTEMPTS=2", step)
-        self.assertIn('if [ "${STATUS}" -ne 2 ]', step)
-        self.assertIn("python -m smp_extractor \"${ARGS[@]}\"", step)
-        # The retry must clear the previous attempt's failure report, or the
-        # artifact uploads a stale reason for a successful run.
+        self.assertIn("ATTEMPTS=3", step)
+        self.assertIn('if [ "${STATUS}" -eq 0 ]', step)
+        self.assertIn('python -m smp_extractor "${ARGS[@]}"', step)
         self.assertIn("rm -rf", step)
+        self.assertIn("env.EXTRACT_EXIT == '0'", text)
+
+    def test_daily_schedule_is_11pm_pakistan_time(self):
+        text = (WORKFLOW_DIR / "smp-extract.yml").read_text(encoding="utf-8")
+        self.assertIn('cron: "0 18 * * *"', text)
+        self.assertIn("23:00 Pakistan Standard Time (UTC+5)", text)
 
     def test_unstable_is_treated_as_a_complete_export(self):
         """A complete capture with flaky controls must not fail the run."""
@@ -299,6 +298,13 @@ class WorkflowFileTests(unittest.TestCase):
         )[1].split("- name:", 1)[0]
         self.assertIn("set -o pipefail", sync_step)
         self.assertIn("| tee sync-report.json", sync_step)
+
+    def test_sheets_sync_retries_transient_failures(self):
+        text = self._sync_text()
+        step = text.split("- name: Sync the bundle into the workbook", 1)[1].split("- name:", 1)[0]
+        self.assertIn("for attempt in 1 2 3", step)
+        self.assertIn("sleep 30", step)
+        self.assertIn('exit "${SYNC_STATUS}"', step)
 
     def test_sync_reads_the_sheet_configuration_from_secrets(self):
         text = self._sync_text()

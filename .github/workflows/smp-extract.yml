@@ -39,8 +39,8 @@ on:
         default: true
         type: boolean
   schedule:
-    # Weekly refresh, Mondays 03:00 UTC. Adjust or remove as needed.
-    - cron: "0 3 * * 1"
+    # Daily at 23:00 Pakistan Standard Time (UTC+5) = 18:00 UTC.
+    - cron: "0 18 * * *"
 
 # Never let two runs write to the repository at the same time.
 concurrency:
@@ -210,31 +210,26 @@ jobs:
           fi
           printf 'Running: python -m smp_extractor %s\n' "${ARGS[*]}"
 
-          # Exit code 2 means no bundle at all: the portal was unreachable,
-          # sign-in failed, or the run crashed. The extractor already retries
-          # navigation and each school individually, so a second *whole-run*
-          # attempt here is the last line of defence against a bad few minutes
-          # on the portal's side — the previous behaviour turned a single stalled
-          # navigation into a red workflow with nothing to show for it.
-          #
-          # Exit code 1 means a bundle *was* produced but at least one school is
-          # incomplete. That is deliberately not retried and deliberately fails
-          # the job, so a partial export can never look green.
-          ATTEMPTS=2
+          # Retry both hard failures (exit 2) and incomplete captures (exit 1).
+          # Only a completely successful extraction ends the retry loop; after
+          # three attempts any partial result still fails the job and is never
+          # synced to the master sheet. This bounds retries and avoids an
+          # unending scraper loop against the portal.
+          ATTEMPTS=3
           STATUS=2
           for attempt in $(seq 1 "${ATTEMPTS}"); do
             if [ "${attempt}" -gt 1 ]; then
-              echo "::warning::The extractor produced no bundle; retrying the whole run (attempt ${attempt} of ${ATTEMPTS}) after 30 s."
-              sleep 30
-              # A failed attempt may have left a failure_report.json behind;
-              # clear the scratch directory so the artifact is unambiguous.
-              rm -rf "${STAGING_DIR:?}"/*.json "${STAGING_DIR:?}"/*.xlsx "${STAGING_DIR:?}"/csv 2>/dev/null || true
+              echo "::warning::Extraction was not complete (exit ${STATUS}); retrying the whole run (attempt ${attempt} of ${ATTEMPTS}) after 60 s."
+              sleep 60
+              # Keep only the latest attempt in the artifact/publish source.
+              rm -rf "${STAGING_DIR:?}"
+              mkdir -p "${STAGING_DIR}"
             fi
             set +e
             python -m smp_extractor "${ARGS[@]}"
             STATUS=$?
             set -e
-            if [ "${STATUS}" -ne 2 ]; then
+            if [ "${STATUS}" -eq 0 ]; then
               break
             fi
           done
@@ -251,7 +246,7 @@ jobs:
         # toggle only exists so a self-hosted runner can watch the browser.
 
       - name: Publish the bundle into data/exports
-        if: ${{ success() && env.PUBLISH == 'true' }}
+        if: ${{ success() && env.PUBLISH == 'true' && env.EXTRACT_EXIT == '0' }}
         run: |
           set +e
           python scripts/publish_exports.py \
@@ -273,7 +268,7 @@ jobs:
           exit "${PUBLISH_STATUS}"
 
       - name: Commit and push the export
-        if: ${{ success() && env.PUBLISH == 'true' }}
+        if: ${{ success() && env.PUBLISH == 'true' && env.EXTRACT_EXIT == '0' }}
         run: |
           git config user.name "smp-extractor[bot]"
           git config user.email "smp-extractor@users.noreply.github.com"

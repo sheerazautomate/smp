@@ -28,7 +28,7 @@ on:
         default: false
         type: boolean
   workflow_run:
-    # Chain off the extraction job so a Sunday-night extraction lands in the
+    # Chain off the daily extraction so its successful export lands in the
     # sheet without anyone pressing a button.
     workflows: ["SMP table extract"]
     types: [completed]
@@ -139,14 +139,28 @@ jobs:
           if [ "${DRY_RUN}" = "true" ]; then
             ARGS+=(--dry-run)
           fi
-          python scripts/sync_sheets.py "${ARGS[@]}" | tee sync-report.json
+          SYNC_STATUS=1
+          for attempt in 1 2 3; do
+            if [ "$attempt" -gt 1 ]; then
+              echo "::warning::Sheets sync failed; retrying in 30 seconds (attempt ${attempt} of 3)."
+              sleep 30
+            fi
+            if python scripts/sync_sheets.py "${ARGS[@]}" | tee sync-report.json; then
+              SYNC_STATUS=0
+              break
+            else
+              SYNC_STATUS=$?
+            fi
+          done
           {
             echo "### Google Sheets sync"
             echo ""
+            echo "Attempts: ${attempt}"
             echo '```json'
             cat sync-report.json
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+          exit "${SYNC_STATUS}"
 
       - name: Remove the key file
         if: ${{ always() }}
